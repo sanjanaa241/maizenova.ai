@@ -1,8 +1,6 @@
-# streamlit_app.py
 # =====================================================================
-# 🌽 AI Crop Predictor - Streamlit Version
-# Predicts maize yield from genotyping lab reports using XGBoost + SHAP
-# Run: streamlit run streamlit_app.py
+# streamlit_app.py — Updated for Real Dryad Dataset + XGBoost
+# Run: python -m streamlit run streamlit_app.py
 # =====================================================================
 
 import streamlit as st
@@ -11,6 +9,7 @@ import numpy as np
 import joblib
 import os
 import io
+import json
 import matplotlib.pyplot as plt
 
 try:
@@ -25,19 +24,15 @@ try:
 except ImportError:
     SHAP_AVAILABLE = False
 
-# =====================================================================
-# PAGE CONFIG
-# =====================================================================
+# ── PAGE CONFIG ───────────────────────────────────────────────────
 st.set_page_config(
-    page_title="🌽 AI Crop Predictor",
+    page_title="🌽 AI Crop Predictor — Real Genomic Data",
     page_icon="🌽",
     layout="wide",
     initial_sidebar_state="expanded"
 )
 
-# =====================================================================
-# CUSTOM CSS
-# =====================================================================
+# ── CSS ───────────────────────────────────────────────────────────
 st.markdown("""
 <style>
     @import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600;700;800&display=swap');
@@ -53,14 +48,14 @@ st.markdown("""
         content: '🌽'; position: absolute; right: 40px; top: 50%;
         transform: translateY(-50%); font-size: 6rem; opacity: 0.15;
     }
-    .hero h1 { font-size: 2.4rem; font-weight: 800; margin: 0 0 8px 0; color: white !important; }
-    .hero p  { font-size: 1rem; opacity: 0.85; margin: 0; color: white !important; }
+    .hero h1 { font-size: 2.2rem; font-weight: 800; margin: 0 0 8px 0; color: white !important; }
+    .hero p  { font-size: 0.95rem; opacity: 0.85; margin: 0; color: white !important; }
     .section-card {
         background: white; border-radius: 16px; padding: 28px;
         margin-bottom: 20px; box-shadow: 0 2px 16px rgba(0,0,0,0.07);
         border: 1px solid #e8f5e9;
     }
-    .section-title { font-size: 1.1rem; font-weight: 700; color: #1b5e20; margin-bottom: 6px; }
+    .section-title    { font-size: 1.1rem; font-weight: 700; color: #1b5e20; margin-bottom: 6px; }
     .section-subtitle { font-size: 0.82rem; color: #888; margin-bottom: 18px; }
     .metric-row { display: flex; gap: 16px; flex-wrap: wrap; margin: 16px 0; }
     .metric-card {
@@ -80,201 +75,203 @@ st.markdown("""
         padding: 14px 32px !important; border-radius: 12px !important;
         border: none !important; width: 100% !important;
     }
-    .stButton > button:hover { transform: translateY(-1px) !important; box-shadow: 0 6px 20px rgba(46,125,50,0.4) !important; }
+    .stButton > button:hover { transform: translateY(-1px) !important; }
     [data-testid="stSidebar"] { background: linear-gradient(180deg, #1b5e20, #2e7d32) !important; }
     [data-testid="stSidebar"] * { color: white !important; }
 </style>
 """, unsafe_allow_html=True)
 
-# =====================================================================
-# CONSTANTS
-# =====================================================================
-FEATURE_NAMES = ['Marker1', 'Marker2', 'Marker3', 'Temperature', 'Rainfall']
-SNP_ENCODE    = {'AA': 0, 'AT': 1, 'TA': 1, 'TT': 2}
-MODEL_PATH    = os.path.join(os.path.dirname(__file__), 'models', 'trained_model.pkl')
-DATA_PATH     = os.path.join(os.path.dirname(__file__), 'data', 'processed_dataset.csv')
+# ── CONSTANTS ─────────────────────────────────────────────────────
+BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
+MODEL_DIR  = os.path.join(BASE_DIR, 'models')
+DATA_DIR   = os.path.join(BASE_DIR, 'data')
+FEAT_PATH  = os.path.join(DATA_DIR, 'feature_names.txt')
+META_PATH  = os.path.join(MODEL_DIR, 'model_meta.json')
+MODEL_PATH = os.path.join(MODEL_DIR, 'xgboost_model.json')
+PKL_PATH   = os.path.join(MODEL_DIR, 'trained_model.pkl')
 
-# =====================================================================
-# SESSION STATE INIT — keeps results alive when selectbox changes
-# =====================================================================
-if 'df_result' not in st.session_state:  st.session_state.df_result = None
-if 'X_result'  not in st.session_state:  st.session_state.X_result  = None
-if 'sv_result' not in st.session_state:  st.session_state.sv_result = None
-if 'predicted' not in st.session_state:  st.session_state.predicted = False
+# ── SESSION STATE ─────────────────────────────────────────────────
+if 'df_result' not in st.session_state: st.session_state.df_result = None
+if 'X_result'  not in st.session_state: st.session_state.X_result  = None
+if 'sv_result' not in st.session_state: st.session_state.sv_result = None
+if 'predicted' not in st.session_state: st.session_state.predicted = False
+if 'feat_names' not in st.session_state: st.session_state.feat_names = None
 
-# =====================================================================
-# HELPER FUNCTIONS
-# =====================================================================
-def encode_snp(val):
-    if isinstance(val, str):
-        return SNP_ENCODE.get(val.strip().upper(), 0)
-    return int(val)
+# ── LOAD MODEL ────────────────────────────────────────────────────
+@st.cache_resource
+def load_model_and_features():
+    # Load feature names
+    if not os.path.exists(FEAT_PATH):
+        return None, None, None, "Feature names file not found! Run merge_and_preprocess.py first."
+    with open(FEAT_PATH, 'r') as f:
+        feature_names = [line.strip() for line in f.readlines()]
+
+    # Load metadata
+    meta = {}
+    if os.path.exists(META_PATH):
+        with open(META_PATH, 'r') as f:
+            meta = json.load(f)
+
+    # Load XGBoost model
+    if XGB_AVAILABLE and os.path.exists(MODEL_PATH):
+        model = xgb.XGBRegressor()
+        model.load_model(MODEL_PATH)
+        return model, feature_names, meta, None
+
+    # Fallback to pickle
+    if os.path.exists(PKL_PATH):
+        model = joblib.load(PKL_PATH)
+        return model, feature_names, meta, None
+
+    return None, feature_names, meta, "Model not found! Run train_xgboost.py first."
 
 @st.cache_resource
-def load_model():
-    xgb_path = os.path.join(os.path.dirname(__file__), 'maize_yield_model.json')
-    if XGB_AVAILABLE and os.path.exists(xgb_path):
-        m = xgb.XGBRegressor()
-        m.load_model(xgb_path)
-        return m, "XGBoost"
-    if os.path.exists(MODEL_PATH):
-        return joblib.load(MODEL_PATH), "Random Forest"
-    return None, None
-
-@st.cache_resource
-def load_explainer(_model):
+def load_explainer(_model, _feature_names):
     if not SHAP_AVAILABLE or _model is None:
         return None
     try:
-        bg = pd.read_csv(DATA_PATH)[FEATURE_NAMES]
-        return shap.TreeExplainer(_model, bg)
+        merged_path = os.path.join(DATA_DIR, 'merged_dataset.csv')
+        if os.path.exists(merged_path):
+            bg = pd.read_csv(merged_path)[_feature_names].sample(
+                min(100, len(pd.read_csv(merged_path))), random_state=42
+            )
+            return shap.TreeExplainer(_model, bg)
+        return shap.TreeExplainer(_model)
     except Exception:
-        try:
-            return shap.TreeExplainer(_model)
-        except Exception:
-            return None
+        return None
 
-def process_csv(uploaded_file, temperature, rainfall):
-    content = uploaded_file.read().decode("utf-8")
-    df      = pd.read_csv(io.StringIO(content))
-    col_map = {}
-    for col in df.columns:
-        cl = col.strip().lower()
-        if   cl in ['snp1', 'marker1']: col_map[col] = 'Marker1'
-        elif cl in ['snp2', 'marker2']: col_map[col] = 'Marker2'
-        elif cl in ['snp3', 'marker3']: col_map[col] = 'Marker3'
-        elif cl in ['sample_id', 'sampleid', 'id', 'line', 'variety']: col_map[col] = 'Sample_ID'
-    df.rename(columns=col_map, inplace=True)
-    if 'Sample_ID' not in df.columns:
-        df['Sample_ID'] = [f"Sample_{i+1}" for i in range(len(df))]
-    for src, dst in [('Marker1','SNP1_orig'), ('Marker2','SNP2_orig'), ('Marker3','SNP3_orig')]:
-        if src in df.columns:
-            df[dst] = df[src].astype(str)
-    for col in ['Marker1', 'Marker2', 'Marker3']:
-        if col in df.columns:
-            df[col] = df[col].apply(encode_snp)
-    df['Temperature'] = temperature
-    df['Rainfall']    = rainfall
-    return df
-
-def make_shap_plot(sv):
+def make_shap_bar(sv, feature_names, top_n=15):
     mean_shap = np.abs(sv.values).mean(axis=0)
-    feature_importance = pd.Series(mean_shap, index=FEATURE_NAMES).sort_values(ascending=True)
-    fig, ax = plt.subplots(figsize=(8, 4))
+    feat_df   = pd.Series(mean_shap, index=feature_names).nlargest(top_n).sort_values()
+    fig, ax   = plt.subplots(figsize=(9, 5))
     fig.patch.set_facecolor('#fafafa')
     ax.set_facecolor('#fafafa')
-    bars = ax.barh(feature_importance.index, feature_importance.values,
-                   color='#43a047', height=0.55, edgecolor='white', linewidth=1.5)
-    for bar, val in zip(bars, feature_importance.values):
-        ax.text(val + 0.002, bar.get_y() + bar.get_height()/2,
-                f'{val:.3f}', va='center', ha='left', fontsize=9, fontweight='600', color='#333')
-    ax.set_xlabel('Mean |SHAP Value| — Average Impact on Yield (t/ha)', fontsize=9, color='#555')
-    ax.set_title('Feature Importance (SHAP)', fontsize=12, fontweight='800', color='#1b5e20', pad=12)
-    ax.spines[['top', 'right', 'left']].set_visible(False)
-    ax.tick_params(colors='#555', labelsize=9)
-    ax.xaxis.set_tick_params(length=0)
+    colors = ['#1b5e20' if i >= len(feat_df)-3 else '#43a047' for i in range(len(feat_df))]
+    bars   = ax.barh(feat_df.index, feat_df.values, color=colors, height=0.55, edgecolor='white')
+    for bar, val in zip(bars, feat_df.values):
+        ax.text(val + 0.0001, bar.get_y() + bar.get_height()/2,
+                f'{val:.4f}', va='center', ha='left', fontsize=8, fontweight='600', color='#333')
+    ax.set_xlabel('Mean |SHAP Value|', fontsize=9, color='#555')
+    ax.set_title(f'Top {top_n} Most Important SNP Markers (SHAP)', fontsize=11,
+                 fontweight='800', color='#1b5e20')
+    ax.spines[['top','right','left']].set_visible(False)
     plt.tight_layout()
     return fig
 
-def make_individual_shap_plot(shap_values, feature_names, sample_id):
-    vals  = shap_values
-    pairs = sorted(zip(feature_names, vals), key=lambda x: x[1])
+def make_individual_shap(shap_vals, feature_names, sample_id, top_n=10):
+    pairs  = sorted(zip(feature_names, shap_vals), key=lambda x: abs(x[1]), reverse=True)[:top_n]
+    pairs  = sorted(pairs, key=lambda x: x[1])
     labels = [p[0] for p in pairs]
     values = [p[1] for p in pairs]
     colors = ['#ef5350' if v < 0 else '#43a047' for v in values]
-    fig, ax = plt.subplots(figsize=(7, 3.5))
+    fig, ax = plt.subplots(figsize=(8, 4))
     fig.patch.set_facecolor('white')
-    ax.set_facecolor('white')
-    bars = ax.barh(labels, values, color=colors, height=0.5, edgecolor='white', linewidth=1)
-    for bar, val in zip(bars, values):
-        x_pos = val + (0.003 if val >= 0 else -0.003)
+    ax.barh(labels, values, color=colors, height=0.5, edgecolor='white')
+    for i, (label, val) in enumerate(zip(labels, values)):
+        x_pos = val + (0.0001 if val >= 0 else -0.0001)
         ha    = 'left' if val >= 0 else 'right'
-        ax.text(x_pos, bar.get_y() + bar.get_height()/2,
-                f'{val:+.3f}', va='center', ha=ha, fontsize=8.5, fontweight='600',
+        ax.text(x_pos, i, f'{val:+.4f}', va='center', ha=ha,
+                fontsize=8, fontweight='600',
                 color='#2e7d32' if val >= 0 else '#c62828')
     ax.axvline(0, color='#999', linewidth=1, linestyle='--')
-    ax.set_xlabel('SHAP Value (impact on yield t/ha)', fontsize=8.5, color='#666')
-    ax.set_title(f'Feature Contributions — {sample_id}', fontsize=10, fontweight='700', color='#1b5e20')
+    ax.set_xlabel('SHAP Value (impact on yield)', fontsize=8.5, color='#666')
+    ax.set_title(f'Top {top_n} SNP Contributions — {sample_id}',
+                 fontsize=10, fontweight='700', color='#1b5e20')
     ax.spines[['top','right','left']].set_visible(False)
-    ax.tick_params(colors='#555', labelsize=8.5)
     plt.tight_layout()
     return fig
 
-# =====================================================================
-# SIDEBAR
-# =====================================================================
+# ── SIDEBAR ───────────────────────────────────────────────────────
 with st.sidebar:
     st.markdown("## 🌽 AI Crop Predictor")
     st.markdown("---")
     st.markdown("### 📖 How It Works")
     st.markdown("""
-1. **Upload** genotyping lab CSV
-2. **Set** climate conditions
-3. **Predict** yield instantly
-4. **Explore** SHAP explanations
+1. Upload **Geno_data CSV** from your lab
+2. System maps GIDs to SNP features
+3. **XGBoost** predicts yield instantly
+4. **SHAP** explains which markers matter
     """)
     st.markdown("---")
     st.markdown("### 📋 CSV Format")
     st.markdown("""
-```
-Sample_ID,SNP1,SNP2,SNP3
-Line_A,AA,AT,TT
-Line_B,TT,AA,AT
-```
-SNP values: `AA`, `AT`, `TT`
+Your file must have:
+- `GID` column (sample IDs)
+- SNP marker columns (0/1 values)
     """)
     st.markdown("---")
     st.markdown("### 🧬 SNP Encoding")
     st.markdown("""
-| SNP | Code |
-|-----|------|
-| AA  |  0   |
-| AT  |  1   |
-| TT  |  2   |
+| Value | Meaning |
+|-------|---------|
+| 0 | Homozygous ref |
+| 1 | Heterozygous |
     """)
-    st.markdown("---")
-    st.markdown("### ℹ️ About")
-    st.markdown("Built with Random Forest + SHAP for explainable crop yield prediction.")
 
-# =====================================================================
-# MAIN PAGE
-# =====================================================================
+# ── MAIN PAGE ─────────────────────────────────────────────────────
 st.markdown("""
 <div class="hero">
     <h1>🌽 AI Crop Predictor</h1>
-    <p>Upload your genotyping lab report → Get instant yield predictions + SHAP explanations</p>
+    <p>Real Genomic Data · XGBoost Model · SHAP Explainability · Dryad Dataset</p>
 </div>
 """, unsafe_allow_html=True)
 
-model, model_type = load_model()
-if model is None:
-    st.error("⚠️ Model not found! Please run `python src/train_model.py` first.")
-    st.stop()
-st.success(f"✅ Model loaded: **{model_type}**")
+# Load model
+model, feature_names, meta, error = load_model_and_features()
 
-# =====================================================================
-# STEP 1 — FILE UPLOAD
-# =====================================================================
+if error:
+    st.error(f"⚠️ {error}")
+    st.stop()
+
+st.session_state.feat_names = feature_names
+model_type = meta.get('model_type', 'XGBoost') if meta else 'XGBoost'
+
+# Model metrics banner
+if meta:
+    st.markdown(f"""
+    <div class="metric-row">
+        <div class="metric-card">
+            <div class="metric-value">✅ Ready</div>
+            <div class="metric-label">Model Status</div>
+        </div>
+        <div class="metric-card">
+            <div class="metric-value">{meta.get('test_r2', 'N/A')}</div>
+            <div class="metric-label">Test R² Score</div>
+        </div>
+        <div class="metric-card">
+            <div class="metric-value">{meta.get('test_rmse', 'N/A')}</div>
+            <div class="metric-label">RMSE (t/ha)</div>
+        </div>
+        <div class="metric-card">
+            <div class="metric-value">{meta.get('n_features', len(feature_names))}</div>
+            <div class="metric-label">SNP Markers</div>
+        </div>
+        <div class="metric-card">
+            <div class="metric-value">{meta.get('n_samples_train', 'N/A')}</div>
+            <div class="metric-label">Training Samples</div>
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+# ── STEP 1 — UPLOAD ───────────────────────────────────────────────
 st.markdown('<div class="section-card">', unsafe_allow_html=True)
-st.markdown('<div class="section-title">📂 Step 1 — Upload Genotyping Lab Report</div>', unsafe_allow_html=True)
-st.markdown('<div class="section-subtitle">Upload a CSV file from your genotyping lab. SNP values (AA/AT/TT) are encoded automatically.</div>', unsafe_allow_html=True)
+st.markdown('<div class="section-title">📂 Step 1 — Upload Genomic Data (Geno_data CSV)</div>', unsafe_allow_html=True)
+st.markdown('<div class="section-subtitle">Upload your Geno_data CSV file. Must contain GID column and SNP marker columns with 0/1 values.</div>', unsafe_allow_html=True)
 
 uploaded_file = st.file_uploader(
-    "Choose your lab report CSV file", type=["csv"],
-    help="CSV must have columns: Sample_ID, SNP1 (or Marker1), SNP2, SNP3"
+    "Choose Geno_data CSV file", type=["csv"],
+    help="Must have GID column and SNP marker columns"
 )
 if uploaded_file:
-    st.markdown('<div class="success-box">✅ File uploaded successfully! Scroll down to set climate data and predict.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="success-box">✅ File uploaded! Set climate conditions below and click Predict.</div>', unsafe_allow_html=True)
 else:
-    st.markdown('<div class="info-box">💡 No file yet? Use the sample format shown in the sidebar.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="info-box">💡 Upload your Geno_data CSV file from the Dryad dataset.</div>', unsafe_allow_html=True)
 st.markdown('</div>', unsafe_allow_html=True)
 
-# =====================================================================
-# STEP 2 — CLIMATE CONDITIONS
-# =====================================================================
+# ── STEP 2 — CLIMATE CONDITIONS ───────────────────────────────────
 st.markdown('<div class="section-card">', unsafe_allow_html=True)
 st.markdown('<div class="section-title">🌦️ Step 2 — Set Climate Conditions</div>', unsafe_allow_html=True)
-st.markdown('<div class="section-subtitle">These climate values will be applied to all samples in your uploaded file.</div>', unsafe_allow_html=True)
+st.markdown('<div class="section-subtitle">These climate values will be recorded alongside your genomic predictions.</div>', unsafe_allow_html=True)
 
 col1, col2 = st.columns(2)
 with col1:
@@ -294,87 +291,88 @@ st.markdown(f"""
 """, unsafe_allow_html=True)
 st.markdown('</div>', unsafe_allow_html=True)
 
-# =====================================================================
-# STEP 3 — PREDICT BUTTON
-# =====================================================================
+# ── STEP 3 — PREDICT ──────────────────────────────────────────────
 st.markdown('<div class="section-card">', unsafe_allow_html=True)
 st.markdown('<div class="section-title">🔍 Step 3 — Predict Yield</div>', unsafe_allow_html=True)
 predict_clicked = st.button("🌽 Predict Yield for All Samples", use_container_width=True)
 st.markdown('</div>', unsafe_allow_html=True)
 
-# =====================================================================
-# RUN PREDICTION — save to session_state
-# =====================================================================
 if predict_clicked:
     if uploaded_file is None:
         st.error("⚠️ Please upload a CSV file first!")
     else:
-        with st.spinner("🔄 Processing lab report and predicting yields..."):
+        with st.spinner("🔄 Processing genomic data and predicting yields..."):
             try:
                 uploaded_file.seek(0)
-                df      = process_csv(uploaded_file, temperature, rainfall)
-                missing = [c for c in FEATURE_NAMES if c not in df.columns]
-                if missing:
-                    st.error(f"❌ Missing columns: {', '.join(missing)}")
+                df = pd.read_csv(io.StringIO(uploaded_file.read().decode("utf-8")))
+
+                # Standardize GID column
+                df.rename(columns={df.columns[0]: 'GID'}, inplace=True)
+
+                # Check which features are available
+                available = [f for f in feature_names if f in df.columns]
+                missing   = [f for f in feature_names if f not in df.columns]
+
+                if len(available) == 0:
+                    st.error("❌ No matching SNP marker columns found! Make sure you upload Geno_data CSV.")
                     st.stop()
 
-                X = df[FEATURE_NAMES].copy()
-                df['Predicted_Yield'] = model.predict(X).round(2)
+                if len(missing) > 0:
+                    st.warning(f"⚠️ {len(missing)} features missing — filling with 0. {len(available)} features matched.")
+                    for col in missing:
+                        df[col] = 0
 
-                # ✅ Save everything to session state
+                X = df[feature_names].fillna(0).values
+                predictions = model.predict(X)
+                df['Predicted_Yield'] = predictions.round(4)
+
                 st.session_state.df_result = df.copy()
-                st.session_state.X_result  = X.copy()
+                st.session_state.X_result  = pd.DataFrame(X, columns=feature_names)
                 st.session_state.predicted = True
 
-                # Pre-compute SHAP values and save
+                # SHAP values
                 if SHAP_AVAILABLE:
-                    explainer = load_explainer(model)
+                    explainer = load_explainer(model, feature_names)
                     if explainer:
-                        st.session_state.sv_result = explainer(X)
+                        X_df = pd.DataFrame(X, columns=feature_names)
+                        st.session_state.sv_result = explainer(X_df)
 
             except Exception as e:
                 st.error(f"❌ Error: {str(e)}")
                 st.exception(e)
 
-# =====================================================================
-# SHOW RESULTS — reads from session_state (persists across reruns)
-# =====================================================================
+# ── RESULTS ───────────────────────────────────────────────────────
 if st.session_state.predicted and st.session_state.df_result is not None:
     df = st.session_state.df_result
     X  = st.session_state.X_result
     sv = st.session_state.sv_result
 
-    # ── STEP 4: OUTPUT TABLE ──────────────────────────────────────────
+    # ── STEP 3: RESULTS TABLE ─────────────────────────────────────
     st.markdown('<div class="section-card">', unsafe_allow_html=True)
-    st.markdown('<div class="section-title">📊 Step 4 — Prediction Results</div>', unsafe_allow_html=True)
-    st.markdown(f'<div class="section-subtitle">{len(df)} samples processed successfully.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="section-title">📊 Step 3 — Prediction Results</div>', unsafe_allow_html=True)
 
     avg_yield = df['Predicted_Yield'].mean()
     max_yield = df['Predicted_Yield'].max()
     min_yield = df['Predicted_Yield'].min()
-    best_line = df.loc[df['Predicted_Yield'].idxmax(), 'Sample_ID']
+    best_gid  = df.loc[df['Predicted_Yield'].idxmax(), 'GID']
 
     st.markdown(f"""
     <div class="metric-row">
-        <div class="metric-card"><div class="metric-value">{avg_yield:.2f}</div><div class="metric-label">Avg Yield (t/ha)</div></div>
-        <div class="metric-card"><div class="metric-value" style="color:#1b5e20">{max_yield:.2f}</div><div class="metric-label">Best Yield (t/ha)</div></div>
-        <div class="metric-card"><div class="metric-value" style="color:#c62828">{min_yield:.2f}</div><div class="metric-label">Lowest Yield (t/ha)</div></div>
-        <div class="metric-card"><div class="metric-value" style="font-size:1rem">{best_line}</div><div class="metric-label">Best Variety</div></div>
+        <div class="metric-card"><div class="metric-value">{avg_yield:.4f}</div><div class="metric-label">Avg Yield (t/ha)</div></div>
+        <div class="metric-card"><div class="metric-value" style="color:#1b5e20">{max_yield:.4f}</div><div class="metric-label">Best Yield (t/ha)</div></div>
+        <div class="metric-card"><div class="metric-value" style="color:#c62828">{min_yield:.4f}</div><div class="metric-label">Lowest Yield (t/ha)</div></div>
+        <div class="metric-card"><div class="metric-value" style="font-size:1rem">{best_gid}</div><div class="metric-label">Best GID</div></div>
+        <div class="metric-card"><div class="metric-value">{len(df)}</div><div class="metric-label">Samples Predicted</div></div>
     </div>
     """, unsafe_allow_html=True)
 
-    display_cols = ['Sample_ID']
-    for orig, label in [('SNP1_orig','SNP1'), ('SNP2_orig','SNP2'), ('SNP3_orig','SNP3')]:
-        if orig in df.columns:
-            df[label] = df[orig]
-            display_cols.append(label)
-    display_cols += ['Temperature', 'Rainfall', 'Predicted_Yield']
-    display_df = df[display_cols].copy()
-    display_df.columns = [c.replace('Predicted_Yield', 'Yield (t/ha)') for c in display_df.columns]
-
+    df['Temperature'] = temperature
+    df['Rainfall'] = rainfall
+    display_df = df[['GID', 'Temperature', 'Rainfall', 'Predicted_Yield']].copy()
+    display_df.columns = ['GID', 'Temperature (°C)', 'Rainfall (mm)', 'Yield (t/ha)']
     st.dataframe(
         display_df.style.background_gradient(subset=['Yield (t/ha)'], cmap='Greens')
-                        .format({'Yield (t/ha)': '{:.2f}'}),
+                        .format({'Yield (t/ha)': '{:.4f}'}),
         use_container_width=True,
         height=min(400, 60 + len(df) * 38)
     )
@@ -384,84 +382,69 @@ if st.session_state.predicted and st.session_state.df_result is not None:
                        file_name="yield_predictions.csv", mime="text/csv")
     st.markdown('</div>', unsafe_allow_html=True)
 
-    # ── STEP 5: SHAP EXPLANATION ──────────────────────────────────────
+    # ── STEP 4: SHAP ──────────────────────────────────────────────
     st.markdown('<div class="section-card">', unsafe_allow_html=True)
-    st.markdown('<div class="section-title">🧠 Step 5 — SHAP Feature Explanation</div>', unsafe_allow_html=True)
-    st.markdown('<div class="section-subtitle">SHAP shows how much each feature increased or decreased the yield prediction.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="section-title">🧠 Step 4 — SHAP Feature Explanation</div>', unsafe_allow_html=True)
 
     if not SHAP_AVAILABLE:
-        st.markdown('<div class="warn-box">⚠️ SHAP not installed. Run: <code>pip install shap</code></div>', unsafe_allow_html=True)
+        st.warning("⚠️ Install SHAP: pip install shap")
     elif sv is None:
         st.warning("SHAP values could not be computed.")
     else:
-        tab1, tab2 = st.tabs(["📊 Overall Feature Importance", "🔍 Per-Sample Analysis"])
+        tab1, tab2 = st.tabs(["📊 Overall Marker Importance", "🔍 Per-Sample Analysis"])
 
         with tab1:
-            st.markdown("**Which features matter most across all samples?**")
-            fig_summary = make_shap_plot(sv)
-            st.pyplot(fig_summary, use_container_width=True)
+            st.markdown("**Top 15 most important SNP markers across all samples:**")
+            fig = make_shap_bar(sv, feature_names)
+            st.pyplot(fig, use_container_width=True)
             plt.close()
 
-            # Markers only recommendation
-            mean_shap      = np.abs(sv.values).mean(axis=0)
-            marker_indices = [i for i, f in enumerate(FEATURE_NAMES) if f.startswith('Marker')]
-            top_marker_idx = max(marker_indices, key=lambda i: mean_shap[i])
-            top_marker     = FEATURE_NAMES[top_marker_idx]
-            top_marker_val = mean_shap[top_marker_idx]
-            marker_ranking = sorted(marker_indices, key=lambda i: mean_shap[i], reverse=True)
+            # Top marker
+            mean_shap  = np.abs(sv.values).mean(axis=0)
+            top_idx    = np.argmax(mean_shap)
+            top_marker = feature_names[top_idx]
+            top_val    = mean_shap[top_idx]
+
+            top5 = pd.Series(mean_shap, index=feature_names).nlargest(5)
+            ranking = '  ›  '.join([f"<strong>{f}</strong> ({v:.4f})" for f,v in top5.items()])
 
             st.markdown(f"""
             <div class="success-box">
-            🏆 <strong>Most Influential Genomic Marker: {top_marker}</strong><br>
-            Among all SNP markers, <strong>{top_marker}</strong> has the highest impact
-            with a mean |SHAP| of <strong>{top_marker_val:.3f} t/ha</strong>.<br><br>
-            📊 <strong>Marker Ranking:</strong>
-            {'  &nbsp;›&nbsp;  '.join([f"<strong>{FEATURE_NAMES[i]}</strong> ({mean_shap[i]:.3f})" for i in marker_ranking])}
+            🏆 <strong>Most Influential SNP Marker: {top_marker}</strong><br>
+            Mean |SHAP| = <strong>{top_val:.4f}</strong><br><br>
+            📊 <strong>Top 5 Marker Ranking:</strong><br>{ranking}
             </div>
             """, unsafe_allow_html=True)
 
         with tab2:
-            st.markdown("**Select a sample to see its individual SHAP breakdown:**")
+            st.markdown("**Select a sample to see its individual SNP contributions:**")
+            gid_list = df['GID'].astype(str).tolist()
+            selected = st.selectbox("Choose GID", gid_list, key="shap_sample")
+            idx      = gid_list.index(selected)
 
-            # ✅ selectbox reads from session_state df — no data loss on rerun
-            sample_list = df['Sample_ID'].tolist()
-            selected    = st.selectbox("Choose sample", sample_list, key="shap_sample")
-            idx         = sample_list.index(selected)
-            shap_vals   = sv.values[idx]
-            input_vals  = X.iloc[idx].tolist()
-
-            # Individual chart
-            fig_ind = make_individual_shap_plot(shap_vals, FEATURE_NAMES, selected)
+            shap_vals = sv.values[idx]
+            fig_ind   = make_individual_shap(shap_vals, feature_names, selected)
             st.pyplot(fig_ind, use_container_width=True)
             plt.close()
 
-            # Breakdown table
+            # Top 10 breakdown table
+            top_pairs = sorted(zip(feature_names, shap_vals),
+                               key=lambda x: abs(x[1]), reverse=True)[:10]
             breakdown = pd.DataFrame({
-                'Feature':     FEATURE_NAMES,
-                'Input Value': [f"{v:.1f}" for v in input_vals],
-                'SHAP Impact': [f"{'+' if v > 0 else ''}{v:.4f} t/ha" for v in shap_vals],
-                'Effect':      ['▲ Increases yield' if v > 0.001 else '▼ Decreases yield' if v < -0.001 else '≈ Neutral' for v in shap_vals]
+                'SNP Marker': [p[0] for p in top_pairs],
+                'SHAP Value': [f"{'+' if p[1]>0 else ''}{p[1]:.4f}" for p in top_pairs],
+                'Effect':     ['▲ Increases yield' if p[1]>0.0001
+                               else '▼ Decreases yield' if p[1]<-0.0001
+                               else '≈ Neutral' for p in top_pairs]
             })
             st.dataframe(breakdown, use_container_width=True, hide_index=True)
 
-            # Best marker recommendation
-            marker_shaps = [(f, v) for f, v in zip(FEATURE_NAMES, shap_vals) if f.startswith('Marker')]
-            marker_shaps.sort(key=lambda x: x[1], reverse=True)
-            best_marker, best_val = marker_shaps[0]
-
-            if best_val > 0:
+            best_marker = max(zip(feature_names, shap_vals), key=lambda x: x[1])
+            if best_marker[1] > 0:
                 st.markdown(f"""
                 <div class="success-box">
-                ⭐ <strong>Most Feasible Marker for {selected}: {best_marker}</strong><br>
-                This marker <strong>increases yield by +{best_val:.3f} t/ha</strong>
-                and is the best genomic choice for this variety.
-                </div>
-                """, unsafe_allow_html=True)
-            else:
-                st.markdown(f"""
-                <div class="warn-box">
-                ⚠️ All markers show neutral or negative impact for <strong>{selected}</strong>.
-                Consider different SNP combinations for better yield.
+                ⭐ <strong>Best SNP Marker for {selected}: {best_marker[0]}</strong><br>
+                This marker increases yield by <strong>+{best_marker[1]:.4f} t/ha</strong>
                 </div>
                 """, unsafe_allow_html=True)
 
@@ -471,6 +454,6 @@ else:
     if not st.session_state.predicted:
         st.markdown("""
         <div class="info-box">
-        👆 Upload your lab report CSV and set climate conditions above, then click <strong>Predict Yield</strong> to see results.
+        👆 Upload your <strong>Geno_data CSV</strong> and click <strong>Predict Yield</strong> to see results.
         </div>
         """, unsafe_allow_html=True)
